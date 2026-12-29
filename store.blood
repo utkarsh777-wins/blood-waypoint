@@ -1,0 +1,172 @@
+namespace waypoint
+
+priv const INDEX: str = ".checkpoints/index"
+priv const OBJECTS: str = ".checkpoints/blobs"
+
+@derive(std.Json, Eq)
+priv struct Entry { path: str, key: str, mode: u32 }
+@derive(std.Json)
+priv struct Snapshot {
+    id: u64, parent: u64, time: i64, message: str,
+    argv: Vec<str>, status: i64, files: Vec<Entry>
+}
+@derive(std.Json)
+priv struct History { next: u64, head: u64, pending: u64, rows: Vec<Snapshot> }
+@derive(std.Json)
+priv struct Envelope { payload: str, checksum: str }
+
+priv fn invalid(path: str) -> std.sys.IoError { std.sys.io(.Invalid, path) }
+
+priv fn digest(b: [u8]) -> str {
+    "${std.hash.xxh64(b, 0)}-${std.hash.crc32c(b)}-${b.len()}"
+}
+
+priv fn publish(path: str, data: [u8], mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, mode)?
+    f.write_all(data) catch { e => { std.sys.AtomicFile.abort(move f); fail e } }
+    std.sys.AtomicFile.commit_durable(move f, .Stable)?
+}
+
+priv fn syncDir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+priv fn commit(h: History) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let payload = std.json.encode(h)
+    let checksum = digest(payload)
+    publish(INDEX, std.json.encode(Envelope { payload, checksum }), 384)?
+}
+
+priv fn load() -> History needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read_text(INDEX) catch { std.Malformed {} => fail invalid(INDEX), _ => ? }
+    let box = std.json.decode<Envelope>(raw) ?? fail invalid(INDEX)
+    if digest(box.payload) != box.checksum { fail invalid(INDEX) }
+    std.json.decode<History>(box.payload) ?? fail invalid(INDEX)
+}
+
+priv fn initialize() needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(OBJECTS)?
+    syncDir(".")?
+    syncDir(".checkpoints")?
+    if !std.sys.Fs.exists(INDEX)? {
+        commit(History { next: 1, head: 0, pending: 0, rows: [] })?
+    }
+}
+
+priv fn lookup(h: History, id: u64) -> view Snapshot fails { std.sys.IoError } {
+    for row in h.rows { if row.id == id { return row } }
+    fail invalid("unknown checkpoint $id")
+}
+
+priv fn blob(key: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read("$OBJECTS/$key")?
+    if digest(data) != key { fail invalid("damaged blob $key") }
+    data
+}
+
+priv fn walk(dir: str, mut files: Vec<Entry>, saving: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(dir)?
+    if !listing.invalid.is_empty() { fail invalid(dir) }
+    for item in listing.entries {
+        if item.name == ".git" || item.name == ".checkpoints" { continue }
+        let path = if dir == "." { item.name.clone() } else { "$dir/${item.name}" }
+        let info = std.sys.Fs.stat(path)?
+        if info.kind is .Dir {
+            files.push(Entry { path: path.clone(), key: "", mode: 0 })
+            walk(path, mut files, saving)?
+        } else if info.kind is .File {
+            let key = ""
+            if saving {
+                let data = std.sys.Fs.read(path)?
+                key = digest(data)
+                let dest = "$OBJECTS/$key"
+                if std.sys.Fs.exists(dest)? {
+                    if std.sys.Fs.read(dest)? != data { fail invalid(dest) }
+                } else { publish(dest, data, 384)? }
+            }
+            files.push(Entry { path, key, mode: info.mode.to_u32() & 511 })
+        } else { fail invalid("unsupported entry $path") }
+    }
+}
+
+priv fn save(message: str, argv: Vec<str>, status: i64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let h = load()?
+    if h.pending != 0 { fail invalid("restore pending") }
+    let files: Vec<Entry> = []
+    walk(".", mut files, true)?
+    syncDir(OBJECTS)?
+    let id = h.next
+    h.rows.push(Snapshot { id, parent: h.head, time: std.sys.Clock.wall().ns,
+        message: message.clone(), argv: argv.clone(), status, files })
+    h.next += 1
+    h.head = id
+    commit(h)?
+    id
+}
+
+priv fn verifyFiles(files: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        for part in f.path.split("/") {
+            if part == "" || part == "." || part == ".." || part == ".git" || part == ".checkpoints" {
+                fail invalid(f.path)
+            }
+        }
+        if f.key != "" { let _ = blob(f.key)? }
+    }
+}
+
+// Replay is idempotent. Only remove empty directories so nested exclusions survive.
+priv fn applyTree(target: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    verifyFiles(target)?
+    let current: Vec<Entry> = []
+    walk(".", mut current, false)?
+    let dirs: Set<str> = Set.new()
+    let paths: Set<str> = Set.new()
+    for f in target {
+        if f.key == "" { let _ = dirs.insert(f.path.clone()) }
+        else { let _ = paths.insert(f.path.clone()) }
+    }
+    for i in 0..current.len() {
+        let f = current[current.len() - 1 - i]
+        let isDir = std.sys.Fs.stat(f.path)?.kind is .Dir
+        if isDir && !dirs.contains(f.path) {
+            if std.sys.Fs.list(f.path)?.is_empty() { std.sys.Fs.remove_tree(f.path)? }
+        } else if !isDir && !paths.contains(f.path) { std.sys.Fs.remove(f.path)? }
+    }
+    for f in target {
+        if f.key == "" { std.sys.Fs.make_dir_all(f.path)? }
+        else { publish(f.path, blob(f.key)?, f.mode)? }
+    }
+    for f in target { if f.key == "" { syncDir(f.path)? } }
+    syncDir(".")?
+}
+
+priv fn recover() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = load()?
+    if h.pending == 0 { return }
+    applyTree(lookup(h, h.pending)?.files)?
+    h.head = h.pending
+    h.pending = 0
+    commit(h)?
+}
+
+priv fn restore(id: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = load()?
+    verifyFiles(lookup(h, id)?.files)?
+    let current: Vec<Entry> = []
+    walk(".", mut current, false)?
+    h.pending = id
+    commit(h)?
+    recover() catch { e => { recover()?; fail e } }
+}
+
+test "durable snapshot round trip" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        initialize()?
+        std.sys.Fs.write("a", std.bytes.of_str("one"))?
+        let id = save("first", [], -1)?
+        std.sys.Fs.write("a", std.bytes.of_str("two"))?
+        restore(id)?
+        assert std.sys.Fs.read_text("a")? == "one"
+    }
+}

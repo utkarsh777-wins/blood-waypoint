@@ -1,0 +1,13 @@
+namespace waypoint
+
+pub fn greet() -> str {
+    "hello from waypoint\n"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(greet())?
+}
+
+test "greets" {
+    assert greet() == "hello from waypoint\n"
+}
