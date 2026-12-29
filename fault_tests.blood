@@ -1,0 +1,151 @@
+namespace waypoint
+
+priv layer Scenario(move op: u64): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        initialize()?
+        std.sys.Fs.write("a", [1])?
+        std.sys.Fs.write("b", [2])?
+        let _ = save("base", [], -1)?
+        std.sys.Fs.write("a", [3])?
+        std.sys.Fs.write("b", [4])?
+        std.sys.Fs.write("c", [5])?
+        if op == 2 {
+            std.sys.Fs.write("$OBJECTS/garbage", [6])?
+            std.sys.Fs.write("$OBJECTS/more", [7])?
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        if op == 0 { let _ = save("second", [], -1)? }
+        else if op == 1 { restore(1)? }
+        else { collect(load()?)? }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        recover()?
+        let h = load()?
+        if h.pending != 0 || h.rows.is_empty() || h.rows.len() > 2 { return false }
+        for row in h.rows { verifyFiles(row.files)? }
+        if lookup(h, 1)?.files.len() != 2 { return false }
+        if h.rows.len() == 2 && (op != 0 || lookup(h, 2)?.files.len() != 3) { return false }
+        let a = std.sys.Fs.read("a")?
+        let b = std.sys.Fs.read("b")?
+        let count = std.sys.Fs.list(".")?.len()
+        let before = a == [3] && b == [4] && count == 4 && std.sys.Fs.read("c")? == [5]
+        let target = a == [1] && b == [2] && count == 3 && !std.sys.Fs.exists("c")?
+        before || (op == 1 && target)
+    }
+}
+
+test "power cuts during save" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, Scenario(0) } {
+        let result = std.sim.sim_fs_cut_sweep()?
+        assert result.baseline_ok
+        assert result.first_bad_at == 0
+        assert result.passed
+    }
+}
+test "power cuts during restore" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, Scenario(1) } {
+        let result = std.sim.sim_fs_cut_sweep()?
+        assert result.baseline_ok
+        assert result.first_bad_at == 0
+        assert result.passed
+    }
+}
+test "power cuts during gc" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, Scenario(2) } {
+        let result = std.sim.sim_fs_cut_sweep()?
+        assert result.baseline_ok
+        assert result.first_bad_at == 0
+        assert result.passed
+    }
+}
+
+// SimDisk counts operations from disk creation, including fixture setup.
+// Sweep absolute counters, arming only once setup has completed.
+priv fn transient(op: u64) needs { std.sys.Fs, std.sim.Disk, std.sim.CutSweepTarget, std.test.Asserts } fails { std.sys.IoError } {
+    let failures: u64 = 0
+    let partialGc = false
+    for at in 1..=64 {
+        let _ = std.sim.Disk.run(.Reset)?
+        std.sim.CutSweepTarget.setup()?
+        let policy = std.sim.SimFsFaults { space: 0, eio_at: if op >= 2 { 0 } else { at },
+            meta_eio_at: if op >= 2 { at } else { 0 } }
+        std.sim.Disk.faults(policy)
+        let result = try std.sim.CutSweepTarget.run()
+        std.sim.Disk.faults(.{ space: 0, eio_at: 0 })
+        if result.is_err() {
+            failures += 1
+            if op == 2 && std.sys.Fs.list(OBJECTS)?.len() == 3 { partialGc = true }
+            let a = std.sys.Fs.read("a")?
+            let b = std.sys.Fs.read("b")?
+            assert (a == [1] && b == [2] && !std.sys.Fs.exists("c")?) ||
+                (a == [3] && b == [4] && std.sys.Fs.read("c")? == [5])
+            assert std.sim.CutSweepTarget.verify()?
+        }
+    }
+    assert failures >= 2
+    if op == 2 { assert partialGc }
+}
+
+test "save write and sync EIO" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, Scenario(0) } { transient(0)? }
+}
+test "restore write and sync EIO" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, Scenario(1) } { transient(1)? }
+}
+test "gc EIO between unlinks" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, Scenario(2) } { transient(2)? }
+}
+
+test "corrupt blobs and manifests fail closed" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        initialize()?
+        std.sys.Fs.write("file", [1])?
+        let id = save("base", [], -1)?
+        std.sys.Fs.write("file", [2])?
+        let h = load()?
+        let key = h.rows[0].files[0].key
+        std.sys.Fs.write("$OBJECTS/$key", [3])?
+        assert (try restore(id)).is_err()
+        assert std.sys.Fs.read("file")? == [2]
+        assert (try collect(h)).is_err()
+        std.sys.Fs.write(INDEX, std.bytes.of_str(std.json.encode(Envelope { payload: std.json.encode(h), checksum: "wrong" })))?
+        assert (try load()).is_err()
+    }
+}
+
+test "delete a leaf and collect only unreachable objects" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        initialize()?
+        std.sys.Fs.write("shared", [1])?
+        let id = save("base", [], -1)?
+        std.sys.Fs.write("unique", [2])?
+        let leaf = save("next", [], -1)?
+        let h = load()?
+        assert (try deleteLeaf(mut h, id)).is_err()
+        deleteLeaf(mut h, leaf)?
+        collect(load()?)?
+        assert std.sys.Fs.list(OBJECTS)?.len() == 1
+        restore(id)?
+        assert std.sys.Fs.read("shared")? == [1]
+        assert !std.sys.Fs.exists("unique")?
+    }
+}
+
+test "nested git metadata survives conflicting restore" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        initialize()?
+        std.sys.Fs.write("project", [1])?
+        let id = save("file", [], -1)?
+        std.sys.Fs.remove("project")?
+        std.sys.Fs.make_dir_all("project/sub/.git")?
+        std.sys.Fs.write("project/sub/.git/head", [2])?
+        assert (try restore(id)).is_err()
+        assert load()?.pending == 0
+        assert std.sys.Fs.read("project/sub/.git/head")? == [2]
+    }
+}
+
+test "restore metadata EIO including stage renames" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed, Scenario(1) } { transient(3)? }
+}

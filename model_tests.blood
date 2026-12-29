@@ -1,0 +1,130 @@
+namespace waypoint
+
+// Two checkpoints share bit 1, each owns one additional blob.
+// A restore writes two files. Only stable states are visible to callers.
+@derive(Copy, Eq, Hash)
+priv struct World {
+    roots: u8, objects: u8, left: u8, right: u8,
+    intent: u8, previous: u8, expected: u8
+}
+@derive(Copy)
+priv struct Machine {}
+@derive(Copy)
+priv enum Op { Save(u8), Delete(u8), Start(u8), WriteFirst, Fail, Finish, Gc }
+
+priv fn reachable(roots: u8) -> u8 {
+    let mask: u8 = 0
+    if roots & 1 != 0 { mask = mask | 3 }
+    if roots & 2 != 0 { mask = mask | 5 }
+    mask
+}
+
+impl verify.Model<World, Op> for Machine {
+    fn init(_m: Self, mut out: Vec<World>) {
+        out.push(World { roots: 0, objects: 0, left: 0, right: 0, intent: 0, previous: 0, expected: 0 })
+    }
+    fn actions(_m: Self, s: World, mut out: Vec<Op>) {
+        if s.intent != 0 {
+            out.push(.WriteFirst)
+            out.push(.Fail)
+            out.push(.Finish)
+        } else {
+            out.push(.Gc)
+            for id in 1u8..=2u8 {
+                out.push(.Save(id))
+                if s.roots & id != 0 { out.push(.Start(id)); out.push(.Delete(id)) }
+            }
+        }
+    }
+    fn step(_m: Self, s: World, a: Op) -> Option<World> {
+        let w = s
+        match a {
+            .Save(id) => { w.objects = w.objects | reachable(id); w.roots = w.roots | id },
+            .Delete(id) => w.roots = w.roots ^ id,
+            .Gc => w.objects = w.objects & reachable(w.roots),
+            .Start(id) => { w.previous = w.left; w.intent = id; w.expected = id },
+            .WriteFirst => w.left = w.intent,
+            .Fail => {
+                // No publication yet, or replay the remaining rename after a cut.
+                if w.left == w.intent { w.right = w.intent }
+                w.intent = 0
+            },
+            .Finish => { w.left = w.intent; w.right = w.intent; w.intent = 0 },
+        }
+        .Some(w)
+    }
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let required = reachable(w.roots)
+        if w.objects & required != required {
+            broken.push(verify.FailureId.in_suite("checkpoint", "gc", .Custom("missing blob")))
+        }
+        if w.intent == 0 && (w.left != w.right || (w.left != w.expected && w.left != w.previous)) {
+            broken.push(verify.FailureId.in_suite("checkpoint", "restore", .Custom("partial tree")))
+        }
+    }
+}
+
+test "all reachable two-checkpoint states retain shared blobs and recover whole trees" {
+    let spec = verify.spec<Machine, World, Op>(Machine {})
+    let _ = spec.explore(.{ name: "checkpoint" })
+}
+
+test "directory map agrees after arbitrary edits saves and restores" (seed: u64, mut t: std.Tape) {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        initialize()?
+        let model: Map<str, u64> = Map.new()
+        let versions: Vec<Map<str, u64>> = []
+        for i in 0..32 {
+            let path = "file${t.pick(4)}"
+            let op = t.pick(5)
+            if op <= 1 {
+                let value = t.pick(256)
+                std.sys.Fs.write(path, [value.to_u8()])?
+                model.insert(path.clone(), value)
+            } else if op == 2 {
+                if model.remove(path).is_some() { std.sys.Fs.remove(path)? }
+            } else if op == 3 || versions.is_empty() {
+                versions.push(model.clone())
+                assert save("step $i seed $seed", [], -1)? == versions.len()
+            } else {
+                let index = t.pick(versions.len())
+                restore(index + 1)?
+                model = versions[index].clone()
+            }
+            assert std.sys.Fs.list(".")?.len() == model.len() + 1
+            for name in model.keys_view() { assert std.sys.Fs.read(name)? == [model.get(name)?.to_u8()] }
+        }
+    }
+}
+
+test "timeline clamps movement and resets scrolling" {
+    let b = Browser { pages: [Page { title: "1", lines: ["a", "b"] }, Page { title: "2", lines: [] }], index: 0, offset: 0 }
+    transition(mut b, .Older)
+    transition(mut b, .Down)
+    transition(mut b, .Down)
+    assert b.offset == 1
+    transition(mut b, .Newer)
+    transition(mut b, .Newer)
+    assert b.offset == 0 && b.index == 1
+}
+
+test "timeline renders the selected checkpoint and text hunk headlessly" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        initialize()?
+        std.sys.Fs.write("a", std.bytes.of_str("same\nold"))?
+        let _ = save("base", [], -1)?
+        std.sys.Fs.write("a", std.bytes.of_str("same\nnew"))?
+        let _ = save("edited", [], -1)?
+        let h = load()?
+        let lines = changes(h.rows[0].files, h.rows[1].files)?
+        assert lines.len() == 4
+        let page = Page { title: label(h.rows[1], h.head), lines }
+        let b = Browser { pages: [page], index: 0, offset: 0 }
+        let app = tui.TestApp.new<Key>(90, 24)
+        app.draw { mut v => draw(b, mut v) }
+        assert app.contains("edited")
+        assert app.contains("old")
+        assert app.contains("new")
+        assert !app.contains("same")
+    }
+}

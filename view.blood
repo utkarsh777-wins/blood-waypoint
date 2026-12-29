@@ -1,0 +1,100 @@
+namespace waypoint
+
+priv fn label(row: Snapshot, head: u64) -> str {
+    let marker = if row.id == head { "*" } else { " " }
+    let command = if row.argv.is_empty() { "" } else { " ${std.json.encode(row.argv)}" }
+    let status = if row.status < 0 { "" } else { " exit=${row.status}" }
+    "$marker#${row.id} <- ${row.parent}  ${row.time}  ${std.json.encode(row.message)}$command$status"
+}
+
+priv struct Delta { kind: str, path: str, old: str, new: str }
+
+// A single replacement hunk with unchanged prefix and suffix trimmed.
+// JSON quoting keeps paths and untrusted command output safe for terminals.
+priv fn renderChange(mut lines: Vec<str>, delta: Delta) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let old = delta.old
+    let new = delta.new
+    lines.push("${delta.kind}  ${std.json.encode(delta.path)}")
+    if old == new { return }
+    let a = if old == "" { [] } else { blob(old)? }
+    let b = if new == "" { [] } else { blob(new)? }
+    let .Ok(first) = try std.text.from_utf8(a) else { lines.push("  binary"); return }
+    let .Ok(last) = try std.text.from_utf8(b) else { lines.push("  binary"); return }
+    let left = first.split("\n")
+    let right = last.split("\n")
+    let start: u64 = 0
+    let endA = left.len()
+    let endB = right.len()
+    while start < endA && start < endB && left[start] == right[start] { start += 1 }
+    while endA > start && endB > start && left[endA-1] == right[endB-1] {
+        endA -= 1
+        endB -= 1
+    }
+    lines.push("  @@ line ${start + 1} @@")
+    for i in start..endA { lines.push("- ${std.json.encode(left[i])}") }
+    for i in start..endB { lines.push("+ ${std.json.encode(right[i])}") }
+}
+
+priv fn changes(left: Vec<Entry>, right: Vec<Entry>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let before: Map<str, Entry> = Map.new()
+    for f in left { before.insert(f.path.clone(), f.clone()) }
+    let lines: Vec<str> = []
+    for f in right {
+        if before.remove(f.path) is .Some(old) {
+            if old != f { renderChange(mut lines, Delta { kind: "M", path: f.path.clone(), old: old.key.clone(), new: f.key.clone() })? }
+        } else { renderChange(mut lines, Delta { kind: "A", path: f.path.clone(), old: "", new: f.key.clone() })? }
+    }
+    for path in before.keys_view() {
+        if before.get_view(path) is .Some(old) {
+            renderChange(mut lines, Delta { kind: "D", path: path.clone(), old: old.key.clone(), new: "" })?
+        }
+    }
+    lines
+}
+
+priv fn draw(b: Browser, mut v: tui.View<Key>) {
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        v.text("WAYPOINT    h/l checkpoint    j/k changes    q quit", .{ bold: true })
+        if b.pages.is_empty() { v.text("No checkpoints yet") }
+        else {
+            let page = b.pages[b.index]
+            let start = if b.index > 1 { b.index - 2 } else { 0 }
+            for i in start..std.num.min(b.pages.len(), b.index + 3) {
+                if i == b.index { v.text("> ${page.title}", .{ bold: true }) }
+                else { v.text("  ${b.pages[i].title}", .{ dim: true }) }
+            }
+            v.text("${page.lines.len()} diff lines from parent", .{ dim: true })
+            for i in b.offset..std.num.min(page.lines.len(), b.offset + 14) { v.text(page.lines[i]) }
+        }
+    }
+}
+
+priv fn handle(mut b: Browser, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) { return .Quit }
+    if tui.matches_chord(tui.chord('h', 0), ev) { transition(mut b, .Older) }
+    if tui.matches_chord(tui.chord('l', 0), ev) { transition(mut b, .Newer) }
+    if tui.matches_chord(tui.chord('j', 0), ev) { transition(mut b, .Down) }
+    if tui.matches_chord(tui.chord('k', 0), ev) { transition(mut b, .Up) }
+    .Redraw
+}
+
+priv fn timeline(h: History) -> u8 needs { std.sys.Fs, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup, std.sys.Env } fails { std.sys.IoError } {
+    let b = Browser { pages: [], index: 0, offset: 0 }
+    for row in h.rows {
+        let lines = if row.parent == 0 { changes([], row.files)? }
+            else { changes(lookup(h, row.parent)?.files, row.files)? }
+        b.index = b.pages.len()
+        b.pages.push(Page { title: label(row, h.head), lines })
+    }
+    let config = tui.RunConfig { title: "Waypoint" }
+    let rt = tui.Runtime.new<Key>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<Key>(16)
+    defer std.sync.Channel.release(inbox)
+    let status = tui.run(mut rt, mut b, config, wake, inbox,
+        { mut s, mut v => draw(s, mut v) },
+        { mut s, move msg => transition(mut s, msg); tui.Action.Redraw },
+        { mut s, ev, _ => handle(mut s, ev) })
+    if status == 0 { 0 } else { 1 }
+}
