@@ -14,4 +14,3 @@ priv fn transition(mut b: Browser, key: Key) {
         .Up => { if b.offset > 0 { b.offset -= 1 } },
     }
 }
-

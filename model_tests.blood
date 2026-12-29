@@ -107,3 +107,24 @@ test "timeline clamps movement and resets scrolling" {
     transition(mut b, .Newer)
     assert b.offset == 0 && b.index == 1
 }
+
+test "timeline renders the selected checkpoint and text hunk headlessly" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, std.sys.Clock.Fixed } {
+        initialize()?
+        std.sys.Fs.write("a", std.bytes.of_str("same\nold"))?
+        let _ = save("base", [], -1)?
+        std.sys.Fs.write("a", std.bytes.of_str("same\nnew"))?
+        let _ = save("edited", [], -1)?
+        let h = load()?
+        let lines = changes(h.rows[0].files, h.rows[1].files)?
+        assert lines.len() == 4
+        let page = Page { title: label(h.rows[1], h.head), lines }
+        let b = Browser { pages: [page], index: 0, offset: 0 }
+        let app = tui.TestApp.new<Key>(90, 24)
+        app.draw { mut v => draw(b, mut v) }
+        assert app.contains("edited")
+        assert app.contains("old")
+        assert app.contains("new")
+        assert !app.contains("same")
+    }
+}
