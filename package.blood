@@ -2,7 +2,7 @@ Package {
     name: "waypoint"
     version: "0.1.0"
     entry: "waypoint.main"
-    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
-    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+    ffi: Ffi {}
+    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

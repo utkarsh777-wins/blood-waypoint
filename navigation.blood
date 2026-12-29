@@ -1,0 +1,17 @@
+namespace waypoint
+
+@derive(Copy)
+priv enum Key { Older, Newer, Down, Up }
+priv struct Page { title: str, lines: Vec<str> }
+priv struct Browser { pages: Vec<Page>, index: u64, offset: u64 }
+
+priv fn transition(mut b: Browser, key: Key) {
+    if b.pages.is_empty() { return }
+    match key {
+        .Older => { if b.index > 0 { b.index -= 1; b.offset = 0 } },
+        .Newer => { if b.index + 1 < b.pages.len() { b.index += 1; b.offset = 0 } },
+        .Down => { if b.offset + 1 < b.pages[b.index].lines.len() { b.offset += 1 } },
+        .Up => { if b.offset > 0 { b.offset -= 1 } },
+    }
+}
+

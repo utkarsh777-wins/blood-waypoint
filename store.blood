@@ -115,6 +115,19 @@ priv fn verifyFiles(files: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoEr
     }
 }
 
+priv const STAGE: str = ".checkpoints/stage"
+
+// Reserve space for the whole target before publishing the restore intent.
+priv fn stage(target: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.remove_tree(STAGE)?
+    std.sys.Fs.make_dir_all(STAGE)?
+    for i in 0..target.len() {
+        let f = target[i]
+        if f.key != "" { publish("$STAGE/$i", blob(f.key)?, f.mode)? }
+    }
+    syncDir(".checkpoints")?
+}
+
 // Replay is idempotent. Only remove empty directories so nested exclusions survive.
 priv fn applyTree(target: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
     verifyFiles(target)?
@@ -133,9 +146,17 @@ priv fn applyTree(target: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoErr
             if std.sys.Fs.list(f.path)?.is_empty() { std.sys.Fs.remove_tree(f.path)? }
         } else if !isDir && !paths.contains(f.path) { std.sys.Fs.remove(f.path)? }
     }
-    for f in target {
+    std.sys.Fs.make_dir_all(STAGE)?
+    for i in 0..target.len() {
+        let f = target[i]
         if f.key == "" { std.sys.Fs.make_dir_all(f.path)? }
-        else { publish(f.path, blob(f.key)?, f.mode)? }
+        else {
+            let temp = "$STAGE/$i"
+            if !std.sys.Fs.exists(temp)? || digest(std.sys.Fs.read(temp)?) != f.key {
+                publish(temp, blob(f.key)?, f.mode)?
+            }
+            std.sys.Fs.rename(temp, f.path)?
+        }
     }
     for f in target { if f.key == "" { syncDir(f.path)? } }
     syncDir(".")?
@@ -144,6 +165,7 @@ priv fn applyTree(target: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoErr
 priv fn recover() needs { std.sys.Fs } fails { std.sys.IoError } {
     let h = load()?
     if h.pending == 0 { return }
+    syncDir(".checkpoints")?
     applyTree(lookup(h, h.pending)?.files)?
     h.head = h.pending
     h.pending = 0
@@ -155,8 +177,25 @@ priv fn restore(id: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     verifyFiles(lookup(h, id)?.files)?
     let current: Vec<Entry> = []
     walk(".", mut current, false)?
+    let target = lookup(h, id)?
+    // A protected subtree blocks replacing any of its ancestors with a file.
+    let replacing: Set<str> = Set.new()
+    for f in target.files { if f.key != "" { let _ = replacing.insert(f.path.clone()) } }
+    for entry in current {
+        if std.sys.Fs.stat(entry.path)?.kind is .Dir {
+            if std.sys.Fs.exists("${entry.path}/.git")? || std.sys.Fs.exists("${entry.path}/.checkpoints")? {
+                let prefix = ""
+                for part in entry.path.split("/") {
+                    if prefix != "" { prefix.push("/") }
+                    prefix.push(part)
+                    if replacing.contains(prefix) { fail invalid("protected directory at $prefix") }
+                }
+            }
+        }
+    }
+    stage(target.files)?
     h.pending = id
-    commit(h)?
+    commit(h) catch { e => { recover()?; fail e } }
     recover() catch { e => { recover()?; fail e } }
 }
 
